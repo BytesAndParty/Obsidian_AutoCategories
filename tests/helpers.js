@@ -20,7 +20,7 @@ export async function loadPlugin() {
 
 export function reset() {
   for (const key of ["notices", "modals", "trashed", "deleted", "writes"]) state[key].length = 0;
-  state.events = 0;
+  Object.assign(state, { events: 0, focus: "editor", cursor: Infinity });
 }
 
 /**

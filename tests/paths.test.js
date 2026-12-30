@@ -89,7 +89,7 @@ await runChecks("paths", async (check) => {
   }
   {
     // Case differs from the file on disk (case-sensitive mode): resolved to the real file name
-    const { app, plugin, v } = await setup(Plugin, { "Categories/Foo.md": "x", "a.md": note(`categories:\n  - "[[Categories/foo]]"\n`) });
+    const { app, plugin, v } = await setup(Plugin, { "Categories/Foo.md": "x", "a.md": note(`categories:\n  - "[[Categories/foo]]"\n`) }, { caseSensitive: true });
     await plugin.processFile(v.getAbstractFileByPath("a.md"));
     await quiet();
     check("links: [[Categories/foo]] resolves to Foo.md, no duplicate foo.md", !exists(v, "Categories/foo.md") && J(fmOf(app, "a.md").categories) === J(["[[Categories/foo]]"]), keys(v));

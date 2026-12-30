@@ -15,7 +15,7 @@ async function run(files, settings, action) {
   for (const [p, c] of Object.entries(files)) app.vault.seed(p, c);
   const plugin = new Plugin(app, { id: "auto-categories" });
   await plugin.onload();
-  Object.assign(plugin.settings, { debounceDelay: 5 }, settings);
+  Object.assign(plugin.settings, { debounceDelay: 5, caseSensitive: true }, settings);
   let ret;
   const { error, warn } = console;
   console.error = console.warn = () => {};
@@ -30,7 +30,8 @@ async function run(files, settings, action) {
   for (const [p, e] of [...app.vault.entries.entries()].sort()) {
     const name = p.split("/").pop().replace(/\.base$/, "");
     const isDefaultBase = p.endsWith(".base") && e.content === (await plugin.generateBaseContent(name));
-    vault[p] = e.content === undefined ? "<folder>" : isDefaultBase ? "<default base>" : e.content;
+    // Bun versions differ in trailing spaces of YAML output ("categories: ")
+    vault[p] = e.content === undefined ? "<folder>" : isDefaultBase ? "<default base>" : e.content.replace(/[ \t]+$/gm, "");
   }
   // Notices are sorted: their order between debounced events and other async work depends on timing
   return { ret, vault, notices: [...state.notices].sort(), trashed: [...state.trashed], modals: state.modals.map((m) => ({ title: m.titleText, dom: dom(m.contentEl) })) };

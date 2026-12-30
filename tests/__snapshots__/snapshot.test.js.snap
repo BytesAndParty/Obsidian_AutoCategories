@@ -120,7 +120,7 @@ Body
 ,
     "a.md": 
 "---
-categories: 
+categories:
   - "[[Books]]"
   - "[[Fiction|F]]"
   - "[[A]]"
@@ -272,7 +272,7 @@ Body
 ,
     "a.md": 
 "---
-categories: 
+categories:
   - "[[Books]]"
   - "[[Fiction|F]]"
   - "[[A]]"
@@ -457,7 +457,7 @@ Body
 ,
     "a.md": 
 "---
-categories: 
+categories:
   - "[[Books]]"
   - "[[Fiction|F]]"
   - "[[A]]"
@@ -475,7 +475,7 @@ Body
 ,
     "b.md": 
 "---
-categories: 
+categories:
   - "[[Single]]"
 ---
 Body
@@ -1673,7 +1673,7 @@ Body
 ,
     "a.md": 
 "---
-categories: 
+categories:
   - "[[Books]]"
   - "[[Fiction|F]]"
   - "[[A]]"
@@ -2001,7 +2001,7 @@ Body
 ,
     "a.md": 
 "---
-categories: 
+categories:
   - "[[Books]]"
   - "[[Fiction|F]]"
   - "[[A]]"
@@ -2025,7 +2025,7 @@ Body
 ,
     "c.md": 
 "---
-categories: 
+categories:
   - "[[USED]]"
   - "[[Missing]]"
 ---
@@ -2185,7 +2185,7 @@ Body
 ,
     "a.md": 
 "---
-categories: 
+categories:
   - "[[Books]]"
   - "[[Fiction|F]]"
   - "[[A]]"
@@ -2203,7 +2203,7 @@ Body
 ,
     "b.md": 
 "---
-categories: 
+categories:
   - "[[Single]]"
 ---
 Body
@@ -2283,8 +2283,8 @@ exports[`snapshot create failure 1`] = `
   "modals": [],
   "notices": [
     "Created category: Ok",
-    "Error creating category "Boom": Error: Simulated failure for Categories/Boom.md",
-    "Error creating category "Boom": Error: Simulated failure for Categories/Boom.md",
+    "Error creating category "Boom": Error: Simulated failure for Templates/Bases/Boom.base",
+    "Error creating category "Boom": Error: Simulated failure for Templates/Bases/Boom.base",
   ],
   "ret": false,
   "trashed": [],
@@ -2305,7 +2305,7 @@ tags:
     "Templates/Bases/Ok.base": "<default base>",
     "a.md": 
 "---
-categories: 
+categories:
   - "[[Boom]]"
   - "[[Ok]]"
 ---
@@ -2721,7 +2721,7 @@ views:
             undefined,
           ],
         ],
-        "d": "Delay before processing changes to notes that are not open in the active editor. The note you are editing is processed when you leave it.",
+        "d": "Delay before a changed note is processed. For the note you are editing it starts once you leave the properties; its categories are converted to links when you leave the note.",
         "h": false,
         "n": "Debounce delay (ms)",
       },

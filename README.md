@@ -6,7 +6,7 @@ Inspired by [Steph Ango's Vault](https://stephango.com/vault) organization syste
 
 ## Features
 
-- **Automatic Category Detection**: When the `categories` field in a note's frontmatter changes, the plugin automatically processes the note as soon as you leave it (open another note or close it; working in a sidebar such as the properties view, or in a tab without a note, still counts as editing). A note that is still being edited is also processed when the plugin is disabled and, as far as Obsidian allows, when Obsidian quits; otherwise the next **Sync all categories** catches it. Notes that change in the background (sync, other plugins) are processed after a short debounce delay. Processing:
+- **Automatic Category Detection**: When the `categories` property of a note changes, the plugin creates what is missing after a short delay. In the note you are editing, this starts as soon as you leave the properties (click into the text, the file explorer or anywhere else), so names are not picked up while you are still typing them. The note itself is only rewritten when you leave it (open another note or close it). Processing:
   - Converts plain text to wikilinks (`Urlaub` → `[[Urlaub]]`)
   - Creates a category page in your Categories folder
   - Creates a corresponding `.base` file for database views
@@ -63,11 +63,12 @@ categories:
 ---
 ```
 
-2. Switch to another note (or close the note), or run **Process current file categories**
-3. The plugin will automatically:
-   - Convert to `[[Books]]` and `[[Fiction]]`
-   - Create `Categories/Books.md` and `Categories/Fiction.md`
-   - Create `Templates/Bases/Books.base` and `Templates/Bases/Fiction.base`
+2. Click into the text of the note. After a short delay the plugin creates
+   - `Templates/Bases/Books.base` and `Templates/Bases/Fiction.base`
+   - `Categories/Books.md` and `Categories/Fiction.md`
+3. When you leave the note, the entries are converted to `[[Books]]` and `[[Fiction]]`
+
+**Process current file categories** does all of this right away and reports the result.
 
 ### Commands
 
@@ -89,16 +90,18 @@ Open the command palette and search for "Auto Categories":
 | Exclude folders | Folders to skip (comma-separated) | `Templates` |
 | Additional category check folders | Extra folders searched for existing category pages (comma-separated) | (empty) |
 | Sync on startup | Auto-sync when Obsidian opens | Off |
-| Case sensitive | Treat `Book` and `book` as different categories (folder names are always compared case-insensitively) | On |
+| Case sensitive | Treat `Book` and `book` as different categories (folder names are always compared case-insensitively) | Off |
 | Show notifications | Display notices on category creation | On |
 | Nested category separator | Separator for nested categories | ` - ` |
-| Debounce delay (ms) | Delay before a note that changed in the background is processed (the note you are editing is processed when you leave it) | `500` |
+| Debounce delay (ms) | Delay before a changed note is processed (for the note you are editing it starts once you leave the properties) | `500` |
 | Base template file path | Vault file used as template for .base files instead of the inline template | (empty) |
 | Base file template (fallback) | Inline template for .base files | (see below) |
 
 ### Category Names
 
 - Characters that are not allowed in file names or would break wikilinks (`\ : * ? " < > | # ^ [ ]`) are replaced with `-`
+- Names that look the same are treated as the same: umlauts are stored in composed form (NFC), non-breaking and other special spaces become plain spaces, soft hyphens and zero-width characters are removed. This matters for text copied from PDFs
+- The property may be written in upper or lower case (`Categories`), and a single value is converted to a list, because the base filter needs one
 - An entry with several links (`"[[A]], [[B]]"`) is split into separate categories
 - Heading links are reduced to the note: `[[Books#Fiction]]` becomes `[[Books]]`
 - Links with a folder path (`[[Categories/Books]]`, `[[Categories/Media/Books]]`) are resolved to the existing category page in the categories folder or a check folder; the category is the name of that page and the link is kept as written. If no such page exists yet, the folder prefix is removed and the rest is treated as a nested category
@@ -108,13 +111,21 @@ Open the command palette and search for "Auto Categories":
 
 - Folder settings (categories, bases, exclude and check folders) are compared **case-insensitively**: `templates` matches the folder `Templates/`, and `ärchiv` matches `ÄRCHIV/`. New pages are created in the existing folder, whatever its spelling in the settings. Duplicate entries that differ only in case are removed.
 - **Exclude folders**: Notes in these folders are never processed. Renaming a category does not change the frontmatter of notes in excluded folders either (plain-text categories there keep the old name; wikilinks are only updated if Obsidian's *Automatically update internal links* is on).
-- **Additional category check folders**: Only used to decide whether a category already exists, so no duplicate page is created in the categories folder. Notes in check folders are never listed as orphans, never deleted and never renamed by the plugin; deleting a category whose page lives in a check folder is refused (its base file is kept, too). To rename a category whose page lives in a check folder, rename that note yourself in Obsidian. The vault root (`/`) is ignored as a check folder.
+  A category that is only used in excluded folders does not count as an orphan.
+- **Additional category check folders**: Only used to decide whether a category already exists, so no duplicate page is created in the categories folder. Notes in check folders are never listed as orphans, never deleted and never renamed by the plugin; deleting a category whose page lives in a check folder is refused (its base file is kept, too). To rename a category whose page lives in a check folder, rename that note yourself in Obsidian (see below). The vault root (`/`) is ignored as a check folder.
 - When the plugin rewrites the `categories` list, entries that are already correct wikilinks are kept exactly as written.
+
+### Renaming, Moving and Links Without a Page
+
+- You can rename a category page directly in Obsidian (file explorer, title). The base file, its filter, the embed and the `categories` of all notes follow.
+- A base file may be moved to another folder as long as the category page still embeds it (`![[Books.base]]`). Deleting a category leaves a moved base file in place and tells you where it is.
+- If you click a new category link before its page exists, Obsidian creates an empty note. The plugin moves this note to the categories folder and uses it as the category page, provided it is still empty and less than a minute old.
 
 ### Upgrading from earlier versions
 
 Category names are sanitized more strictly than before. Check your categories after updating:
 
+- Names that differ only in upper and lower case are the same category unless **Case sensitive** is on (it used to be on by default; a saved setting is kept).
 - `[`, `]`, `#` and `^` are now replaced with `-`, like other characters that are not allowed: `x^y` becomes `x-y`, a plain `C#` becomes `C-`.
 - A link with `#` is read as a heading link: `[[C#]]` becomes `[[C]]` (use the plain text `C#` or rename the category if you meant the name "C#").
 - The plugin rewrites the frontmatter of affected notes when they are processed (or run **Sync all categories**) and creates pages with the new names. The old pages (e.g. `Categories/x^y.md`) are no longer used: they show up in **Find orphan categories** and can be deleted there. Move your own content from an old page to the new one first.

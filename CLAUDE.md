@@ -1,61 +1,41 @@
 # AutoCategories Plugin
 
-## Test Vault
-/Users/robert.stickler/Library/CloudStorage/OneDrive-Personal/Dokumente/Obsidian/Obsidian-Full-Vault
+Obsidian-Plugin: legt für Einträge in der Property `categories` eine Kategorieseite (`Categories/Name.md`) und eine Base (`Templates/Bases/Name.base`) an. Verhalten aus Nutzersicht: `README.md`. Ideen: `ideas.md`.
 
-## Projektstruktur
+Der ganze Code liegt in `src/main.ts`, `main.js` ist das Build-Artefakt (nicht eingecheckt).
 
-```
-AutoCategories/
-├── CLAUDE.md                 # Dieses Dokument
-├── ideas.md                  # Zukünftige Feature-Ideen
-├── src/
-│   └── main.ts               # Haupt-Plugin-Code (alle Klassen)
-├── manifest.json             # Plugin-Metadaten (ID, Version, etc.)
-├── package.json              # Dependencies und Build-Scripts
-├── esbuild.config.mjs        # Build-Konfiguration
-├── tsconfig.json             # TypeScript-Konfiguration
-├── styles.css                # UI-Styling für Modals
-├── tests/                    # bun test: Obsidian-Mock (tests/mock), Testsuiten, Snapshots
-├── bunfig.toml               # bun-test-Konfiguration (Preload des Obsidian-Mocks)
-├── bun.lock                  # Lockfile (wird eingecheckt)
-├── versions.json             # Versionskompatibilität
-├── todo.md                   # Aktuelle TODOs
-└── README.md                 # Plugin-Dokumentation
-```
+## Befehle
 
-## Hauptklassen in main.ts
-
-- **AutoCategoriesPlugin** - Haupt-Plugin-Klasse
-- **CategoriesOverviewModal** - Modal für Kategorien-Übersicht
-- **OrphanCategoriesModal** - Modal für verwaiste Kategorien
-- **AutoCategoriesSettingTab** - Einstellungs-Tab
-
-## Wie Kategorien funktionieren
-
-- Kategorien werden im **Frontmatter** gespeichert: `categories: [["Kategorie"]]`
-- Für jede Kategorie wird eine `.md` und `.base` Datei erstellt
-- Standard-Ordner: `Categories/` (konfigurierbar)
-- Base-Dateien in: `Templates/Bases/` (konfigurierbar)
-
-## Build & Development
-
-**WICHTIG: Niemals npm verwenden, immer bun!**
+Immer bun, nie npm.
 
 ```bash
 bun install
-bun run dev    # Watch mode
-bun run build  # Production build
-bun run test   # Tests gegen src/main.ts (bun test)
-bun run test:build  # Production build + Tests gegen main.js
+bun run dev         # einmaliger Build mit Sourcemap (kein Watch)
+bun run build       # Typecheck + Production-Build
+bun run test        # Tests gegen src/main.ts (ca. 35 s, echte Timer)
+bun run test:build  # Production-Build + Tests gegen main.js
+OBSIDIAN_VAULT_PATH=/pfad/zum/vault bun run deploy
 ```
 
-## Plugin im Vault aktivieren
+Die Tests laufen gegen einen Mock (`tests/mock/obsidian.js`), nicht gegen Obsidian. Nach gewollten Änderungen `bun test --update-snapshots` und den Diff prüfen.
 
-Das kompilierte `main.js` muss in den Vault kopiert werden:
-```
-<Vault>/.obsidian/plugins/auto-categories/
-├── main.js
-├── manifest.json
-└── styles.css
-```
+## Regeln zum Schutz der Notizen
+
+- Gelöscht wird nur im Kategorienordner und die Base am Standardpfad, immer über `trashFile` (Papierkorb). Check-Ordner und Vault-Wurzel sind nie Ziel.
+- Frontmatter nur über `processFrontMatter` schreiben. Die Normalisierung muss idempotent sein, sonst entsteht eine Schleife mit dem `changed`-Event (`tests/loop.test.js`).
+- Die aktive Notiz wird erst beim Verlassen umgeschrieben. Vorher werden nur Seite und Base angelegt, und erst, wenn der Fokus nicht mehr in den Properties ist.
+- Alles, was Kategorien anlegt, geht über `processNote`, jeder Rename über `queueRename`. Die beiden warten aufeinander.
+
+## Stolperfallen in Obsidian
+
+- Der Metadata-Cache hinkt hinterher. Namen zum Anlegen deshalb immer aus Editor oder Datei lesen (`readCategories`).
+- Nach einem Rename schreibt Obsidian Links an vorher gemerkten Textpositionen um, ohne sie zu prüfen. Wer die Notizen dazwischen ändert, beschädigt sie. `followPageRename` wartet das ab.
+- `getActiveFile()` liefert auch nach dem Schließen noch die letzte Notiz, `getActiveViewOfType()` liefert bei Fokus in einer Seitenleiste nichts.
+- Verlässt man die Properties per Tastatur, steht der Cursor an Position 0, also vor dem Frontmatter.
+- `minAppVersion` ist 1.9.0 (Bases), die installierten Typen sind neuer: bei neuen API-Aufrufen `@since` prüfen.
+
+## Bekannte Grenzen
+
+- Beim Umschreiben serialisiert Obsidian das ganze Frontmatter neu, YAML-Kommentare gehen verloren.
+- Namen mit führendem Punkt (`.NET`) ergeben versteckte Dateien, die Obsidian nicht indexiert.
+- „Delete all orphans“ fragt nicht nach.

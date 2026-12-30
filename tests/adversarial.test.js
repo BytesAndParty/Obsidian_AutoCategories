@@ -61,7 +61,7 @@ await runChecks("adversarial", async (check) => {
     const nfd = "Cafe\u0301", nfc = "Caf\u00e9";
     const r = await viaEvent({ ["Categories/" + nfc + ".md"]: "x", "a.md": note(`categories:\n  - "[[${nfd}]]"\n`) }, "a.md");
     info("3c NFD-Link vs. NFC-Datei: Kategoriedateien", catFiles(r.v).map((k) => [k, k.normalize("NFC") === k]));
-    check("3c NFD vs. NFC: keine Schreibschleife", r.settled && r.writes === 0, { w: r.writes });
+    check("3c NFD vs. NFC: Link einmal vereinheitlicht, keine zweite Seite, keine Schreibschleife", r.settled && r.writes === 1 && J(r.cats) === J([`[[${nfc}]]`]) && J(catFiles(r.v)) === J([`Categories/${nfc}.md`]), { w: r.writes, cats: r.cats, k: catFiles(r.v) });
   }
   // ---------- 4 Windows-Pfade ----------
   {
@@ -207,9 +207,11 @@ await runChecks("adversarial", async (check) => {
     const { plugin, v, app } = await setup(Plugin, { "a.md": note(`categories:\n  - Foo\n`) }, { debounceDelay: 50 });
     app.metadataCache._changedLater(v.getAbstractFileByPath("a.md"));
     await tick(10);
+    app.metadataCache.handlers = []; // Obsidian removes the plugin's event handlers on unload
     plugin.onunload();
+    const calls = []; plugin.processFile = async (x) => calls.push(x.path);
     await tick(200);
-    check("7d onunload verwirft ausstehende Debounce-Timer", state.writes.length === 0 && catFiles(v).length === 0, state.writes);
+    check("7d onunload verarbeitet wartende Notizen sofort, kein Timer läuft danach weiter", exists(v, "Categories/Foo.md") && calls.length === 0, { k: catFiles(v), calls });
   }
   {
     // Race: debounced event for a note still referencing Old fires while rename is running

@@ -1,7 +1,8 @@
 // Minimal in-memory mock of the Obsidian API (only what AutoCategories uses).
 // Loaded instead of the real "obsidian" module by tests/setup.js. YAML is handled by Bun.YAML.
 
-export const state = { notices: [], modals: [], trashed: [], deleted: [], writes: [], events: 0 };
+// focus: where the user is working ("editor", "properties" or "sidebar"); cursor: offset in the active note
+export const state = { notices: [], modals: [], trashed: [], deleted: [], writes: [], events: 0, focus: "editor", cursor: Infinity };
 export const settingsLog = [];
 export const tick = (ms = 1) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -21,6 +22,7 @@ export class TAbstractFile {
   get parent() { return this.path === "/" ? null : this.vault.getAbstractFileByPath(parentPath(this.path)); }
 }
 export class TFile extends TAbstractFile {
+  get stat() { const e = this.vault.entries.get(this.path); return { size: e?.content?.length ?? 0, ctime: e?.ctime ?? 0 }; }
   get basename() { const n = this.name; const i = n.lastIndexOf("."); return i <= 0 ? n : n.slice(0, i); }
   get extension() { const n = this.name; const i = n.lastIndexOf("."); return i <= 0 ? "" : n.slice(i + 1); }
 }
@@ -36,12 +38,16 @@ function splitFrontmatter(content) {
   const after = content.indexOf("\n", end + 4);
   return { yaml: content.slice(4, end + 1), rest: after < 0 ? "" : content.slice(after + 1) };
 }
-function parseYaml(yaml) {
-  try { return Bun.YAML.parse(yaml) ?? undefined; } catch { return undefined; }
-}
+// Throws on invalid YAML, like Obsidian
+export function parseYaml(yaml) { return Bun.YAML.parse(yaml) ?? undefined; }
 function parseFrontmatter(content) {
   const s = splitFrontmatter(content);
-  return s ? parseYaml(s.yaml) : undefined;
+  try { return s ? parseYaml(s.yaml) : undefined; } catch { return undefined; }
+}
+export function getFrontMatterInfo(content) {
+  const s = splitFrontmatter(content);
+  if (!s) return { exists: false, frontmatter: "", from: 0, to: 0, contentStart: 0 };
+  return { exists: true, frontmatter: s.yaml, from: 4, to: 4 + s.yaml.length, contentStart: content.length - s.rest.length };
 }
 
 export class Vault {
@@ -49,7 +55,10 @@ export class Vault {
     this.entries = new Map();
     this.entries.set("/", { obj: new TFolder(this, "/") });
     this.failCreate = null; // optional predicate(path) -> simulated failure
+    this.unsaved = new Map(); // path -> text typed in an open editor that is not saved yet
+    this.handlers = {};
   }
+  on(name, cb) { (this.handlers[name] ||= []).push(cb); return { name, cb }; }
   _children(path) {
     return [...this.entries.values()].map((e) => e.obj).filter((o) => o.path !== "/" && parentPath(o.path) === path);
   }
@@ -82,7 +91,7 @@ export class Vault {
     if (this.entries.has(path)) throw new Error("File already exists.");
     if (!this.entries.has(parentPath(path))) throw new Error(`Parent folder missing for ${path}`);
     const obj = new TFile(this, path);
-    this.entries.set(path, { obj, content: data });
+    this.entries.set(path, { obj, content: data, ctime: Date.now() });
     state.writes.push(path);
     this.app.metadataCache._changedLater(obj);
     return obj;
@@ -105,12 +114,15 @@ export class Vault {
   }
   async rename(file, newPath) {
     await tick();
-    if (this.entries.has(newPath) && newPath !== file.path) throw new Error("Destination file already exists!");
+    const oldPath = file.path;
+    if (newPath === oldPath) return;
+    if (this.entries.has(newPath)) throw new Error("Destination file already exists!");
     const e = this.entries.get(file.path);
     this.entries.delete(file.path);
     file.path = newPath;
     this.entries.set(newPath, e);
     this.app.metadataCache._update(file);
+    for (const h of this.handlers.rename || []) h(file, oldPath);
   }
   async delete(file) { await tick(); state.deleted.push(file.path); this.entries.delete(file.path); }
 }
@@ -162,6 +174,7 @@ export class FileManager {
   }
   // Renames and (like "Automatically update internal links") rewrites [[Old]] / [[Old|alias]] links
   async renameFile(file, newPath) {
+    if (newPath === file.path) return;
     const oldName = file.extension === "md" ? file.basename : file.name;
     await this.app.vault.rename(file, newPath);
     const newName = file.extension === "md" ? file.basename : file.name;
@@ -179,15 +192,16 @@ export class FileManager {
 }
 
 export class Workspace {
-  constructor() { this.handlers = {}; this.activeFile = null; this.openFiles = new Set(); }
+  constructor(app) { this.app = app; this.handlers = {}; this.activeFile = null; this.openFiles = new Set(); }
   on(name, cb) { (this.handlers[name] ||= []).push(cb); return { name, cb }; }
   trigger(name, ...args) { for (const cb of this.handlers[name] || []) cb(...args); }
   getActiveFile() { return this.activeFile; }
+  // Like Obsidian: no Markdown view is active while a sidebar has the focus
   getActiveViewOfType() {
-    return this.activeFile ? { file: this.activeFile, getState: () => ({}), setState: async () => {} } : null;
+    return this.activeFile && state.focus !== "sidebar" ? new MarkdownView(this.app, this.activeFile) : null;
   }
   getLeavesOfType(type) {
-    return type === "markdown" ? [...this.openFiles].map((file) => ({ view: Object.assign(new MarkdownView(), { file }) })) : [];
+    return type === "markdown" ? [...this.openFiles].map((file) => ({ view: new MarkdownView(this.app, file) })) : [];
   }
   // Open a note in the active editor (null = an empty tab), firing the events Obsidian fires
   setActiveFile(file) {
@@ -211,7 +225,7 @@ export class App {
     this.vault.app = this;
     this.metadataCache = new MetadataCache(this);
     this.fileManager = new FileManager(this);
-    this.workspace = new Workspace();
+    this.workspace = new Workspace(this);
   }
 }
 
@@ -277,4 +291,33 @@ export class Menu {
   addItem() { return this; }
   showAtMouseEvent() { return this; }
 }
-export class MarkdownView {}
+export class MarkdownView {
+  constructor(app, file) {
+    this.app = app;
+    this.file = file;
+    this.contentEl = { contains: (el) => el === activeDocument.activeElement && state.focus !== "sidebar" };
+    this.editor = {
+      getValue: () => this.getViewData(),
+      getCursor: () => {
+        const before = this.getViewData().slice(0, state.cursor).split("\n");
+        return { line: before.length - 1, ch: before.at(-1).length };
+      },
+      posToOffset: ({ line, ch }) => this.getViewData().split("\n").slice(0, line).join("\n").length + (line ? 1 : 0) + ch,
+    };
+  }
+  getMode() { return "source"; }
+  getState() { return {}; }
+  async setState() {}
+  getViewData() { return this.app.vault.unsaved.get(this.file.path) ?? this.app.vault.content(this.file.path) ?? ""; }
+  async save() {
+    const { unsaved } = this.app.vault;
+    if (!unsaved.has(this.file.path)) return;
+    const text = unsaved.get(this.file.path);
+    unsaved.delete(this.file.path);
+    await this.app.vault.modify(this.file, text);
+  }
+}
+
+// The focused element, reduced to what the plugin asks for
+const focusedElement = { closest: (selector) => (state.focus === "properties" && selector.includes(".metadata-container") ? {} : null) };
+globalThis.activeDocument = { activeElement: focusedElement };

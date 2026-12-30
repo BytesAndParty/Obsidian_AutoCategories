@@ -10,7 +10,10 @@ import {
   MarkdownView,
   Modal,
   Menu,
+  type Tasks,
+  getFrontMatterInfo,
   normalizePath,
+  parseYaml,
 } from "obsidian";
 
 interface AutoCategoriesSettings {
@@ -69,7 +72,7 @@ const DEFAULT_SETTINGS: AutoCategoriesSettings = {
   excludeFolders: ["Templates"],
   categoryCheckFolders: [],
   showNotifications: true,
-  caseSensitive: true,
+  caseSensitive: false,
   syncOnStartup: false,
   nestedSeparator: " - ",
   baseTemplate: DEFAULT_BASE_TEMPLATE,
@@ -82,6 +85,15 @@ const INVALID_CHARS = /[\\:*?"<>|#^[\]]/g;
 
 // Splits a frontmatter value into text and wikilinks: [[Name]], [[Name|Alias]], [[Name#Heading]]
 const LINK_SPLIT = /(\[\[[^[\]|]*(?:\|.*?)?\]\])/;
+
+// Interval for checking whether the user has finished editing the properties of the active note
+const EDITING_RECHECK_MS = 250;
+
+// An empty note younger than this was just created by Obsidian, e.g. by clicking a link without a page
+const NEW_NOTE_MS = 60_000;
+
+// Quitting Obsidian is never delayed longer than this
+const QUIT_TIMEOUT_MS = 5000;
 
 // Commands (registered in onload and listed in the settings tab)
 const COMMANDS: { id: string; name: string; description: string; run: (plugin: AutoCategoriesPlugin) => unknown }[] = [
@@ -100,6 +112,16 @@ interface ParsedCategory {
   target?: string;
 }
 
+interface ProcessResult {
+  // false if an error occurred (already reported to the user)
+  ok: boolean;
+  // The frontmatter is not valid YAML
+  invalid: boolean;
+  categories: string[];
+  created: string[];
+  rewritten: boolean;
+}
+
 /**
  * Trim and normalize a vault path entered by the user. "" stays "" and the vault root
  * ("/", "\", ".") also becomes "", so a folder setting can never point to the whole vault.
@@ -116,6 +138,47 @@ function normalizeUserPath(value: string): string {
  */
 function folderKey(path: string): string {
   return path.normalize("NFC").toLowerCase();
+}
+
+/**
+ * Unify names that look the same: composed umlauts (NFC), plain spaces instead of non-breaking and
+ * other special ones, no invisible characters (soft hyphen, zero-width space). Text copied from
+ * PDFs contains all of these.
+ */
+function cleanName(name: string): string {
+  return name.normalize("NFC").replace(/[\u00AD\u200B\u2060\uFEFF]/g, "").replace(/\s/g, " ");
+}
+
+/**
+ * The frontmatter key holding the categories. Like in Obsidian and Bases, upper and lower case do
+ * not matter ("Categories").
+ */
+function findCategoriesKey(frontmatter: Record<string, unknown>): string | undefined {
+  const keys = Object.keys(frontmatter);
+  return keys.find((key) => key === "categories") ?? keys.find((key) => key.toLowerCase() === "categories");
+}
+
+/**
+ * The categories value of a frontmatter object (undefined if missing or empty)
+ */
+function getCategoriesValue(frontmatter: unknown): unknown {
+  if (!frontmatter || typeof frontmatter !== "object") return undefined;
+  const key = findCategoriesKey(frontmatter as Record<string, unknown>);
+  return (key && (frontmatter as Record<string, unknown>)[key]) || undefined;
+}
+
+/**
+ * Check if a path link ("Sub/Name", "Categories/Sub/Name") points to a page path
+ */
+function linksToPage(linkpath: string, pagePath: string): boolean {
+  return linkpath.includes("/") && ("/" + folderKey(pagePath)).endsWith("/" + folderKey(linkpath) + ".md");
+}
+
+/**
+ * The name of a Markdown file without folder and extension
+ */
+function pageName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1).replace(/\.md$/, "");
 }
 
 /**
@@ -138,15 +201,18 @@ function isInFolder(path: string, folder: string): boolean {
 
 export default class AutoCategoriesPlugin extends Plugin {
   settings: AutoCategoriesSettings = DEFAULT_SETTINGS;
-  private debounceTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
-  // Changed note that is still open in the active editor; processed when the user leaves it
+  // Notes waiting to be processed, by path
+  private scheduled = new Map<string, { file: TFile; timer: ReturnType<typeof setTimeout> }>();
+  // Changed note that is still the active note; its frontmatter is rewritten when the user leaves it
   private pendingActiveFile: TFile | null = null;
   // Serializes category file creation (see ensureCategoryExists)
   private categoryQueue: Promise<void> = Promise.resolve();
-  // Running renames (see renameCategory); processing waits for them
+  // Running renames (see queueRename); processing waits for them
   private renaming: Promise<unknown> = Promise.resolve();
-  // processFile runs that passed the rename lock; a rename waits for them before it starts
-  private processing = new Set<Promise<boolean>>();
+  // Page being renamed by the plugin itself; its rename event is ignored
+  private ownRename: string | null = null;
+  // Processing runs that passed the rename lock; a rename waits for them before it starts
+  private processing = new Set<Promise<ProcessResult>>();
 
   async onload() {
     await this.loadSettings();
@@ -163,12 +229,13 @@ export default class AutoCategoriesPlugin extends Plugin {
     this.registerEvent(
       this.app.metadataCache.on('changed', (file: TFile) => this.onFileChanged(file))
     );
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.onFileRenamed(file, oldPath)));
 
-    // The note being edited is processed when the user leaves it (other tab, other note, closed)
-    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.flushPendingActiveFile(false)));
-    this.registerEvent(this.app.workspace.on("file-open", () => this.flushPendingActiveFile(false)));
-    this.registerEvent(this.app.workspace.on("layout-change", () => this.flushPendingActiveFile(false)));
-    this.registerEvent(this.app.workspace.on("quit", () => this.flushPendingActiveFile(true)));
+    // The frontmatter of the note being edited is rewritten when the user leaves it (other tab, other note, closed)
+    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.onNoteLeft()));
+    this.registerEvent(this.app.workspace.on("file-open", () => this.onNoteLeft()));
+    this.registerEvent(this.app.workspace.on("layout-change", () => this.onNoteLeft()));
+    this.registerEvent(this.app.workspace.on("quit", (tasks) => this.onQuit(tasks)));
 
     // Auto-sync on startup if enabled (wait for vault to be fully loaded)
     if (this.settings.syncOnStartup) {
@@ -179,73 +246,124 @@ export default class AutoCategoriesPlugin extends Plugin {
   }
 
   onunload() {
-    // Clear all debounce timers
-    for (const timer of this.debounceTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.debounceTimers.clear();
-    // The note being edited must not stay unprocessed
-    this.flushPendingActiveFile(true);
+    // Waiting notes must not stay unprocessed
+    this.processWaitingNotes();
   }
 
   /**
-   * A note changed: the active note is processed when the user leaves it (so categories are not
-   * created while typing), all other notes after the debounce delay
+   * Obsidian waits for the promises added to tasks before it closes
    */
-  private onFileChanged(file: TFile) {
-    if (!this.isActiveNote(file)) {
-      this.debouncedProcessFile(file);
-      return;
-    }
-    if (this.pendingActiveFile && this.pendingActiveFile.path !== file.path) {
-      this.flushPendingActiveFile(true);
-    }
-    const timer = this.debounceTimers.get(file.path);
-    if (timer) {
-      clearTimeout(timer);
-      this.debounceTimers.delete(file.path);
-    }
-    this.pendingActiveFile = file;
-  }
-
-  /**
-   * Process the pending note once it is no longer the active note (or always, if force is set)
-   */
-  private flushPendingActiveFile(force: boolean) {
-    const file = this.pendingActiveFile;
-    if (!file || (!force && this.isActiveNote(file))) return;
-    this.pendingActiveFile = null;
-    this.processFile(file);
-  }
-
-  /**
-   * The note is the active file (also while a sidebar such as the properties view has the focus)
-   * and still open in an editor; getActiveFile() may still return a note that was just closed
-   */
-  private isActiveNote(file: TFile): boolean {
-    return (
-      this.app.workspace.getActiveFile()?.path === file.path &&
-      this.app.workspace.getLeavesOfType("markdown").some(
-        (leaf) => leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path
-      )
+  private onQuit(tasks: Tasks) {
+    if (this.scheduled.size === 0 && !this.pendingActiveFile && this.processing.size === 0) return;
+    tasks.addPromise(
+      Promise.race([this.processWaitingNotes(), new Promise((resolve) => setTimeout(resolve, QUIT_TIMEOUT_MS))])
     );
   }
 
   /**
-   * Debounced version of processFile to avoid excessive processing
+   * Process all waiting notes right away; resolves when they and all running ones are done
    */
-  private debouncedProcessFile(file: TFile) {
-    const existingTimer = this.debounceTimers.get(file.path);
-    if (existingTimer) {
-      clearTimeout(existingTimer);
+  private processWaitingNotes(): Promise<unknown> {
+    const files = Array.from(this.scheduled.values(), (entry) => entry.file);
+    if (this.pendingActiveFile && !files.includes(this.pendingActiveFile)) files.push(this.pendingActiveFile);
+    for (const file of files) this.unschedule(file);
+    return Promise.all([...files.map((file) => this.processFile(file)), ...this.processing]);
+  }
+
+  private onFileChanged(file: TFile) {
+    if (!this.getCachedCategories(file)) {
+      this.unschedule(file);
+      return;
     }
+    if (this.isActiveNote(file)) this.setPendingActiveFile(file);
+    this.schedule(file);
+  }
 
+  private setPendingActiveFile(file: TFile) {
+    // There is only one active note, so another pending note has been left
+    if (this.pendingActiveFile && this.pendingActiveFile !== file) this.schedule(this.pendingActiveFile);
+    this.pendingActiveFile = file;
+  }
+
+  /**
+   * Process the pending note completely once it is no longer the active note. The debounce delay
+   * gives Obsidian time to save the note while its tab is closing.
+   */
+  private onNoteLeft() {
+    const file = this.pendingActiveFile;
+    if (!file || this.isActiveNote(file)) return;
+    this.pendingActiveFile = null;
+    this.schedule(file);
+  }
+
+  /**
+   * Process a note after a delay; calling it again restarts the delay
+   */
+  private schedule(file: TFile, delay = this.settings.debounceDelay) {
+    const path = file.path;
+    clearTimeout(this.scheduled.get(path)?.timer);
     const timer = setTimeout(() => {
-      this.debounceTimers.delete(file.path);
-      this.processFile(file);
-    }, this.settings.debounceDelay);
+      this.scheduled.delete(path);
+      this.processScheduled(file);
+    }, delay);
+    this.scheduled.set(path, { file, timer });
+  }
 
-    this.debounceTimers.set(file.path, timer);
+  private unschedule(file: TFile) {
+    if (this.pendingActiveFile === file) this.pendingActiveFile = null;
+    clearTimeout(this.scheduled.get(file.path)?.timer);
+    this.scheduled.delete(file.path);
+  }
+
+  /**
+   * For the active note, only missing pages and bases are created, and only once the user is no
+   * longer editing the properties (a half-typed name must not become a category). Its frontmatter
+   * is rewritten when the note is left. All other notes are processed completely.
+   */
+  private processScheduled(file: TFile) {
+    if (!this.isActiveNote(file)) {
+      if (this.pendingActiveFile === file) this.pendingActiveFile = null;
+      this.processFile(file);
+      return;
+    }
+    this.setPendingActiveFile(file);
+    if (this.isEditingProperties()) {
+      this.schedule(file, Math.max(this.settings.debounceDelay, EDITING_RECHECK_MS));
+    } else {
+      this.processFile(file, false);
+    }
+  }
+
+  /**
+   * The note is the active file (also while a sidebar has the focus) and still open in an editor;
+   * getActiveFile() may still return a note that was just closed
+   */
+  private isActiveNote(file: TFile): boolean {
+    return this.app.workspace.getActiveFile()?.path === file.path && !!this.getOpenView(file);
+  }
+
+  private getOpenView(file: TFile): MarkdownView | null {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      if (leaf.view instanceof MarkdownView && leaf.view.file?.path === file.path) return leaf.view;
+    }
+    return null;
+  }
+
+  /**
+   * Check if the focus is in the properties of the active note or, in source mode, the cursor is in
+   * its frontmatter. The focused element is used instead of editor.hasFocus(), because it stays the
+   * same while another app is in front.
+   */
+  private isEditingProperties(): boolean {
+    const focused = activeDocument.activeElement;
+    // Also while a dialog (e.g. the command palette) covers the properties
+    if (focused?.closest(".metadata-container, .modal-container")) return true;
+
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (!view || view.getMode() !== "source" || !view.contentEl.contains(focused)) return false;
+    const cursor = view.editor.getCursor();
+    // Leaving the properties with the keyboard puts the cursor at the very start of the note
+    return cursor.line > 0 && view.editor.posToOffset(cursor) < getFrontMatterInfo(view.editor.getValue()).contentStart;
   }
 
   async loadSettings() {
@@ -283,11 +401,25 @@ export default class AutoCategoriesPlugin extends Plugin {
 
   /**
    * The categories frontmatter value of a note from the metadata cache
-   * (undefined for excluded notes and notes without categories)
+   * (undefined for notes without categories and, unless includeExcluded is set, for excluded notes).
+   * The cache may lag behind the file, see readCategories.
    */
-  private getCachedCategories(file: TFile): unknown {
-    if (this.shouldExcludeFile(file)) return undefined;
-    return this.app.metadataCache.getFileCache(file)?.frontmatter?.categories || undefined;
+  private getCachedCategories(file: TFile, includeExcluded = false): unknown {
+    if (!includeExcluded && this.shouldExcludeFile(file)) return undefined;
+    return getCategoriesValue(this.app.metadataCache.getFileCache(file)?.frontmatter);
+  }
+
+  /**
+   * The categories frontmatter value of a note as it is right now, including text in an open editor
+   * that is not saved yet. invalid is set if the frontmatter is not valid YAML.
+   */
+  private async readCategories(file: TFile): Promise<{ value?: unknown; invalid: boolean }> {
+    const content = this.getOpenView(file)?.getViewData() || (await this.app.vault.read(file));
+    try {
+      return { value: getCategoriesValue(parseYaml(getFrontMatterInfo(content).frontmatter)), invalid: false };
+    } catch {
+      return { invalid: true };
+    }
   }
 
   private getCategoryPath(categoryName: string): string {
@@ -339,9 +471,10 @@ export default class AutoCategoriesPlugin extends Plugin {
    * Parse a single entry of the categories frontmatter field.
    * An entry may contain several links ("[[A]], [[B]]"), which become separate categories.
    * Returns [] for empty entries and for unfinished links (e.g. still being typed).
-   * sourcePath is the note containing the entry (used to resolve path links).
+   * sourcePath is the note containing the entry (used to resolve path links). formerPage is the old
+   * path of a page that was just renamed: path links to it still stand for the old name.
    */
-  private parseCategoryValue(value: unknown, sourcePath: string): ParsedCategory[] {
+  private parseCategoryValue(value: unknown, sourcePath: string, formerPage?: string): ParsedCategory[] {
     if (value === null || value === undefined) return [];
     if (typeof value === "object" && !Array.isArray(value)) return [];
 
@@ -377,7 +510,12 @@ export default class AutoCategoriesPlugin extends Plugin {
       const linkpath = hashIndex === -1 ? target : target.slice(0, hashIndex);
       // Path links ([[Categories/Sub/Category]]) are resolved to the existing category file
       const file = linkpath.includes("/") ? this.resolveCategoryLink(linkpath, sourcePath) : null;
-      const name = file ? file.basename : this.stripFolderPrefix(linkpath);
+      const name =
+        formerPage && linksToPage(linkpath, formerPage)
+          ? pageName(formerPage)
+          : file
+            ? file.basename
+            : this.stripFolderPrefix(linkpath);
       if (name.trim()) {
         const rewrite = !singleLink || hashIndex !== -1;
         result.push({ name, alias, rewrite, target: rewrite ? undefined : target });
@@ -391,8 +529,14 @@ export default class AutoCategoriesPlugin extends Plugin {
    */
   private resolveCategoryLink(linkpath: string, sourcePath: string): TFile | null {
     const file = this.app.metadataCache.getFirstLinkpathDest(linkpath.trim(), sourcePath);
-    const folders = [this.settings.categoriesFolder, ...this.settings.categoryCheckFolders];
-    return file && file.extension === "md" && folders.some((folder) => isInFolder(file.path, folder)) ? file : null;
+    return file && file.extension === "md" && this.isInCategoryFolders(file.path) ? file : null;
+  }
+
+  /**
+   * Check if a path lies in a folder that may contain category pages (categories folder or a check folder)
+   */
+  private isInCategoryFolders(path: string): boolean {
+    return [this.settings.categoriesFolder, ...this.settings.categoryCheckFolders].some((folder) => isInFolder(path, folder));
   }
 
   /**
@@ -420,8 +564,9 @@ export default class AutoCategoriesPlugin extends Plugin {
    * Resolve the categories frontmatter value: final (flattened, sanitized, deduplicated) category names,
    * the wikilinks to write back and whether the frontmatter has to be rewritten.
    * Entries that are already written correctly (e.g. [[Categories/Name]]) are written back as they are.
+   * A single value is rewritten as a list, because the base filter (categories.contains) needs one.
    */
-  private normalizeCategories(value: unknown, sourcePath: string): {
+  private normalizeCategories(value: unknown, sourcePath: string, formerPage?: string): {
     names: string[];
     links: string[];
     needsUpdate: boolean;
@@ -436,7 +581,7 @@ export default class AutoCategoriesPlugin extends Plugin {
     let needsUpdate = false;
 
     for (const entry of Array.isArray(value) ? value : [value]) {
-      const parsedEntries = this.parseCategoryValue(entry, sourcePath);
+      const parsedEntries = this.parseCategoryValue(entry, sourcePath, formerPage);
       if (parsedEntries.length === 0 && typeof entry === "string" && entry.includes("[[")) {
         output.push(entry);
         continue;
@@ -471,7 +616,7 @@ export default class AutoCategoriesPlugin extends Plugin {
     return {
       names: Array.from(categories.values(), (c) => c.name),
       links: output.map((c) => (typeof c === "string" ? c : this.formatCategoryLink(c.target ?? c.name, c.alias))),
-      needsUpdate,
+      needsUpdate: needsUpdate || (!Array.isArray(value) && categories.size > 0),
       warnings,
     };
   }
@@ -492,7 +637,7 @@ export default class AutoCategoriesPlugin extends Plugin {
     error?: string;
   } {
     // First flatten nested paths
-    const trimmed = this.flattenCategoryName(name).trim();
+    const trimmed = this.flattenCategoryName(cleanName(name)).trim();
     if (!trimmed) {
       return { valid: false, sanitized: "", error: "Category name is empty" };
     }
@@ -510,29 +655,51 @@ export default class AutoCategoriesPlugin extends Plugin {
   }
 
   /**
-   * Process the currently active file
+   * Process the active note right away (command) and report what was done
    */
   async processCurrentFile() {
-    const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (!activeView?.file) {
+    const file = this.app.workspace.getActiveFile();
+    if (!file) {
       new Notice("No active file");
       return;
     }
-    if (this.pendingActiveFile?.path === activeView.file.path) {
-      this.pendingActiveFile = null;
+    if (file.extension !== "md") {
+      new Notice(`"${file.name}" is not a note`);
+      return;
     }
-    if (await this.processFile(activeView.file)) {
-      this.notify("Categories processed");
+    if (this.shouldExcludeFile(file)) {
+      new Notice(`"${file.basename}" is in the categories folder or an excluded folder and is not processed`);
+      return;
+    }
+
+    this.unschedule(file);
+    const { ok, invalid, categories, created, rewritten } = await this.processNote(file, true);
+    if (!ok) return;
+    if (invalid) {
+      new Notice(`The properties of "${file.basename}" are not valid YAML. Nothing was changed.`);
+    } else if (categories.length === 0) {
+      new Notice(`No categories in "${file.basename}"`);
+    } else {
+      new Notice(
+        `Categories: ${categories.length}, created: ${created.length}, properties ${rewritten ? "updated" : "unchanged"}`
+      );
     }
   }
 
   /**
    * Process a single file. Returns false if an error occurred.
+   * Without rewrite, only missing pages and bases are created and the note itself is not changed.
+   */
+  async processFile(file: TFile, rewrite = true): Promise<boolean> {
+    return (await this.processNote(file, rewrite)).ok;
+  }
+
+  /**
    * Waits for a running rename, so a note that still links the old name does not recreate it.
    */
-  async processFile(file: TFile): Promise<boolean> {
+  private async processNote(file: TFile, rewrite: boolean): Promise<ProcessResult> {
     await this.renaming;
-    const task = this.processFileNow(file);
+    const task = this.processNoteNow(file, rewrite);
     this.processing.add(task);
     try {
       return await task;
@@ -541,91 +708,125 @@ export default class AutoCategoriesPlugin extends Plugin {
     }
   }
 
-  private async processFileNow(file: TFile): Promise<boolean> {
+  private async processNoteNow(file: TFile, rewrite: boolean): Promise<ProcessResult> {
+    const nothing: ProcessResult = { ok: true, invalid: false, categories: [], created: [], rewritten: false };
     try {
       // The note may have been deleted meanwhile (debounce, note left after deleting it)
-      if (!this.app.vault.getAbstractFileByPath(file.path)) return true;
+      if (!this.app.vault.getAbstractFileByPath(file.path) || this.shouldExcludeFile(file)) return nothing;
 
-      const cachedCategories = this.getCachedCategories(file);
-      if (!cachedCategories) return true;
+      // The metadata cache may lag behind, and an outdated name would create a category
+      const { value, invalid } = await this.readCategories(file);
+      if (!value) return { ...nothing, invalid };
 
-      let result = this.normalizeCategories(cachedCategories, file.path);
+      let result = this.normalizeCategories(value, file.path);
+      let rewritten = false;
 
       // Update frontmatter if needed (atomic, YAML is written by Obsidian). The result is recomputed
-      // from the frontmatter being written, because the metadata cache may lag behind the file.
-      if (result.needsUpdate) {
+      // from the frontmatter being written, so an edit made in the meantime is not lost.
+      if (rewrite && result.needsUpdate) {
+        await this.getOpenView(file)?.save();
         await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
-          result = this.normalizeCategories(frontmatter.categories, file.path);
-          if (result.needsUpdate) {
-            frontmatter.categories = result.links;
+          const key = findCategoriesKey(frontmatter);
+          result = this.normalizeCategories(key && frontmatter[key], file.path);
+          if (key && result.needsUpdate) {
+            frontmatter[key] = result.links;
+            rewritten = true;
           }
         });
       }
 
-      for (const warning of result.warnings) {
-        new Notice(warning);
+      if (rewrite) {
+        for (const warning of result.warnings) {
+          new Notice(warning);
+        }
       }
 
       // Create category and base files (a failing category does not stop the others)
-      let success = true;
+      const created: string[] = [];
+      let ok = true;
       for (const categoryName of result.names) {
-        if (!(await this.ensureCategoryExists(categoryName))) {
-          success = false;
-        }
+        const outcome = await this.ensureCategoryExists(categoryName);
+        if (outcome === "created") created.push(categoryName);
+        if (outcome === "failed") ok = false;
       }
-      return success;
+      return { ok, invalid: false, categories: result.names, created, rewritten };
     } catch (error) {
       console.error("Auto Categories: Error processing file", error);
       new Notice(`Error processing ${file.name}: ${error}`);
-      return false;
+      return { ...nothing, ok: false };
     }
   }
 
   /**
-   * Ensure a category file and its base file exist. Returns false if an error occurred.
+   * Ensure a category file and its base file exist ("created" refers to the category page).
    * Calls are serialized so that concurrent processing (debounced events, sync)
    * never tries to create the same file twice.
    */
-  ensureCategoryExists(categoryName: string): Promise<boolean> {
+  ensureCategoryExists(categoryName: string): Promise<"created" | "existing" | "failed"> {
     const task = this.categoryQueue.then(() => this.createMissingCategoryFiles(categoryName));
     this.categoryQueue = task.then(() => undefined, () => undefined);
     return task;
   }
 
-  private async createMissingCategoryFiles(categoryName: string): Promise<boolean> {
+  private async createMissingCategoryFiles(categoryName: string): Promise<"created" | "existing" | "failed"> {
     try {
       await this.ensureFolderExists(this.settings.categoriesFolder);
       await this.ensureFolderExists(this.settings.basesFolder);
 
       // An existing category file may live in a subfolder, a check folder or differ in case
-      const existingFile = this.findCategoryFile(categoryName);
-      const basePath = this.getBasePath(existingFile ? existingFile.basename : categoryName);
+      const existingPage = this.findCategoryFile(categoryName);
+      const name = existingPage ? existingPage.basename : categoryName;
 
-      if (!existingFile) {
-        const categoryContent = `---
+      // The base comes first, so the embed of a new page finds it
+      if (!(await this.findBaseFile(name, existingPage))) {
+        await this.app.vault.create(this.getBasePath(name), await this.generateBaseContent(name));
+      }
+
+      const categoryContent = `---
 tags:
   - categories
 ---
 
-![[${categoryName}.base]]
+![[${name}.base]]
 `;
+      // Clicking a link before its page exists makes Obsidian create an empty note: use it as the page
+      const emptyNote = existingPage ?? this.findNewEmptyNote(categoryName);
+      if (!emptyNote) {
         await this.app.vault.create(this.getCategoryPath(categoryName), categoryContent);
-        this.notify(`Created category: ${categoryName}`);
+      } else if (this.isNewEmptyNote(emptyNote)) {
+        // The user may already be typing in it: that text is saved first and kept
+        await this.getOpenView(emptyNote)?.save();
+        if (!existingPage) await this.app.vault.rename(emptyNote, this.getCategoryPath(categoryName));
+        if (isInFolder(emptyNote.path, this.settings.categoriesFolder)) {
+          await this.app.vault.process(emptyNote, (content) => (content.trim() ? content : categoryContent));
+        }
       }
-
-      if (!this.app.vault.getAbstractFileByPath(basePath)) {
-        const baseContent = await this.generateBaseContent(categoryName);
-        await this.app.vault.create(basePath, baseContent);
-      }
-      return true;
+      if (existingPage) return "existing";
+      this.notify(`Created category: ${categoryName}`);
+      return "created";
     } catch (error) {
       console.error(
         `Auto Categories: Error creating category "${categoryName}"`,
         error
       );
       new Notice(`Error creating category "${categoryName}": ${error}`);
-      return false;
+      return "failed";
     }
+  }
+
+  private isNewEmptyNote(file: TFile): boolean {
+    return file.stat.size === 0 && Date.now() - file.stat.ctime < NEW_NOTE_MS;
+  }
+
+  /**
+   * An empty note with the name of a category that was created just now outside the categories folder
+   */
+  private findNewEmptyNote(categoryName: string): TFile | null {
+    return (
+      this.app.vault.getMarkdownFiles().find((file) =>
+        this.categoryNamesMatch(file.basename, categoryName) && this.isNewEmptyNote(file) && !this.shouldExcludeFile(file)
+      ) ?? null
+    );
   }
 
   /**
@@ -674,12 +875,12 @@ tags:
   }
 
   /**
-   * Get all categories used in the vault
+   * Get all categories used in the vault, optionally including notes in excluded folders and category pages
    */
-  getAllUsedCategories(): Set<string> {
+  getAllUsedCategories(includeExcluded = false): Set<string> {
     const allCategories = new Set<string>();
     for (const file of this.app.vault.getMarkdownFiles()) {
-      for (const categoryName of this.normalizeCategories(this.getCachedCategories(file), file.path).names) {
+      for (const categoryName of this.normalizeCategories(this.getCachedCategories(file, includeExcluded), file.path).names) {
         allCategories.add(categoryName);
       }
     }
@@ -754,10 +955,33 @@ tags:
   }
 
   /**
-   * Category pages in the categories folder that are not used in any note
+   * Find the base file of a category: in the bases folder or, if the user moved it, the file that
+   * the category page embeds (![[Name.base]])
    */
-  private getOrphanCategories(usedCategories: Set<string>, existingCategories = this.getAllExistingCategories()): string[] {
-    const used = new Set(Array.from(usedCategories, (cat) => this.normalizeCategoryName(cat)));
+  private async findBaseFile(categoryName: string, page: TFile | null): Promise<TFile | null> {
+    const standard = this.app.vault.getAbstractFileByPath(this.getBasePath(categoryName));
+    if (standard instanceof TFile) return standard;
+    const moved = page && this.app.metadataCache.getFirstLinkpathDest(`${categoryName}.base`, page.path);
+    if (!moved || !this.categoryNamesMatch(moved.basename, categoryName)) return null;
+    return this.embedPattern(categoryName).test(await this.app.vault.read(page)) ? moved : null;
+  }
+
+  /**
+   * Matches the embed of a category's base, also with a folder or a view (![[Bases/Name.base#Cards]])
+   */
+  private embedPattern(categoryName: string): RegExp {
+    return new RegExp(
+      `(!\\[\\[(?:[^\\]|#]*/)?)${this.escapeRegex(categoryName)}(\\.base(?=[\\]|#]))`,
+      this.settings.caseSensitive ? "g" : "gi"
+    );
+  }
+
+  /**
+   * Category pages in the categories folder that are not used in any note. Notes in excluded folders
+   * count as well, so a category that is still used there is not offered for deletion.
+   */
+  private getOrphanCategories(existingCategories = this.getAllExistingCategories()): string[] {
+    const used = new Set(Array.from(this.getAllUsedCategories(true), (cat) => this.normalizeCategoryName(cat)));
     return existingCategories.filter((cat) => !used.has(this.normalizeCategoryName(cat)));
   }
 
@@ -774,15 +998,16 @@ tags:
       used: Array.from(usedCategories).sort(),
       missing: new Set(Array.from(usedCategories).filter((cat) => !known.has(this.normalizeCategoryName(cat)))),
       fileCount: existingCategories.length,
-      orphans: this.getOrphanCategories(usedCategories, existingCategories),
+      orphans: this.getOrphanCategories(existingCategories),
     }).open();
   }
 
   /**
-   * Normalize category name based on caseSensitive setting
+   * Key for comparing category names (respecting the caseSensitive setting)
    */
   private normalizeCategoryName(name: string): string {
-    return this.settings.caseSensitive ? name : name.toLowerCase();
+    const clean = cleanName(name);
+    return this.settings.caseSensitive ? clean : clean.toLowerCase();
   }
 
   /**
@@ -796,7 +1021,7 @@ tags:
    * Find and show orphan categories
    */
   findOrphanCategories() {
-    const orphans = this.getOrphanCategories(this.getAllUsedCategories());
+    const orphans = this.getOrphanCategories();
     if (orphans.length === 0) {
       new Notice("No orphan categories found!");
       return;
@@ -828,6 +1053,8 @@ tags:
         new Notice(`Category "${categoryName}" not found`);
         return false;
       }
+      // Files outside the plugin's folders are never deleted, so a base the user moved is only reported
+      const movedBase = baseFile ? null : await this.findBaseFile(categoryName, categoryFile);
 
       if (categoryFile) {
         await this.app.fileManager.trashFile(categoryFile);
@@ -838,6 +1065,7 @@ tags:
       }
 
       this.notify(`Deleted category: ${categoryName}`);
+      if (movedBase) new Notice(`Base file kept: ${movedBase.path}`);
       return true;
     } catch (error) {
       new Notice(`Error deleting category: ${error}`);
@@ -846,32 +1074,100 @@ tags:
   }
 
   /**
-   * Rename a category. Renames run one after another; processing that already started finishes
-   * first, processing that starts meanwhile waits until the rename is done.
+   * Rename a category page, its base file and the category in all notes
    */
   renameCategory(oldName: string, newName: string): Promise<boolean> {
+    return this.queueRename(() => this.renameCategoryNow(oldName, newName));
+  }
+
+  /**
+   * Renames run one after another; processing that already started finishes first, processing that
+   * starts meanwhile waits until the rename is done.
+   */
+  private queueRename<T>(rename: () => Promise<T>): Promise<T> {
     const task = this.renaming.then(async () => {
       await Promise.all(this.processing);
-      return this.renameCategoryNow(oldName, newName);
+      return rename();
     });
     this.renaming = task.then(() => undefined, () => undefined);
     return task;
   }
 
   /**
-   * Check if a note (according to the metadata cache) uses a category
+   * A category page was renamed in Obsidian (e.g. in the file explorer): update everything that
+   * depends on its name. Moving a page without changing its name needs no update.
    */
-  private usesCategory(file: TFile, categoryName: string): boolean {
-    return this.normalizeCategories(this.getCachedCategories(file), file.path).names.some((name) =>
+  private onFileRenamed(file: TAbstractFile, oldPath: string) {
+    if (oldPath === this.ownRename || !(file instanceof TFile) || file.extension !== "md") return;
+    if (!this.isInCategoryFolders(oldPath) || !this.isInCategoryFolders(file.path)) return;
+    const newName = file.basename;
+    if (newName !== pageName(oldPath)) {
+      this.queueRename(() => this.followPageRename(file, oldPath, newName));
+    }
+  }
+
+  private async followPageRename(page: TFile, oldPath: string, newName: string): Promise<void> {
+    const oldName = pageName(oldPath);
+    try {
+      // After this event Obsidian updates the links to the page, at text positions collected before the
+      // rename. Changing a note in between would damage it. Obsidian queues link updates, so a rename
+      // without effect returns when that update is done.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await this.app.fileManager.renameFile(page, page.path);
+
+      // Another page still has the old name
+      const other = this.findCategoryFile(oldName);
+      if (other && other !== page) return;
+
+      const base = await this.findBaseFile(oldName, page);
+      const notes = this.app.vault.getMarkdownFiles().filter((file) => this.usesCategory(file, oldName, oldPath));
+      if (!base && notes.length === 0) return;
+
+      if (this.validateCategoryName(newName).sanitized !== newName) {
+        new Notice(`"${newName}" cannot be used as a category name. Notes and base file still use "${oldName}".`);
+        return;
+      }
+      const takenBase = base && this.getOtherBaseFile(base, newName);
+      if (takenBase) {
+        new Notice(`Base file "${takenBase.path}" already exists. "${base.path}" is not renamed.`);
+      }
+      await this.updateRenamedCategory({ page, base: takenBase ? null : base, oldName, newName, oldPath });
+      this.notify(`Renamed category: ${oldName} → ${newName}`);
+    } catch (error) {
+      console.error("Auto Categories: Error updating renamed category", error);
+      new Notice(`Error renaming category: ${error}`);
+    }
+  }
+
+  /**
+   * Check if a note (according to the metadata cache) uses a category (formerPage: see parseCategoryValue)
+   */
+  private usesCategory(file: TFile, categoryName: string, formerPage?: string): boolean {
+    return this.normalizeCategories(this.getCachedCategories(file), file.path, formerPage).names.some((name) =>
       this.categoryNamesMatch(name, categoryName)
     );
+  }
+
+  /**
+   * The path of a base file after renaming it in its folder
+   */
+  private getRenamedBasePath(base: TFile, newName: string): string {
+    return normalizePath(`${base.parent ? base.parent.path : ""}/${newName}.base`);
+  }
+
+  /**
+   * A different file that already has the path the base file would get by the rename
+   */
+  private getOtherBaseFile(base: TFile, newName: string): TAbstractFile | null {
+    const existing = this.app.vault.getAbstractFileByPath(this.getRenamedBasePath(base, newName));
+    return existing === base ? null : existing;
   }
 
   /**
    * Resolves once the metadata cache has re-indexed every note that still showed the old name
    * after a rename (or after a timeout, e.g. if such a note was not changed)
    */
-  private waitForReindex(oldName: string, newName: string, timeoutMs = 2000): Promise<void> {
+  private waitForReindex(oldName: string, newName: string, formerPage?: string, timeoutMs = 2000): Promise<void> {
     return new Promise((resolve) => {
       const stale = new Set<string>();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -885,7 +1181,7 @@ tags:
         if (stale.delete(file.path) && stale.size === 0) done();
       });
       for (const file of this.app.vault.getMarkdownFiles()) {
-        const names = this.normalizeCategories(this.getCachedCategories(file), file.path).names;
+        const names = this.normalizeCategories(this.getCachedCategories(file), file.path, formerPage).names;
         // A case-only rename ("foo" -> "Foo") still matches the old name in case-insensitive mode
         if (names.some((name) => name !== newName && this.categoryNamesMatch(name, oldName))) {
           stale.add(file.path);
@@ -931,88 +1227,30 @@ tags:
       return false;
     }
 
-    const newBasePath = this.getBasePath(newName);
-    const baseFile = this.app.vault.getAbstractFileByPath(this.getBasePath(oldFileName));
-    const existingBase = this.app.vault.getAbstractFileByPath(newBasePath);
-    if (baseFile instanceof TFile && existingBase && existingBase !== baseFile) {
-      new Notice(`Base file "${newBasePath}" already exists`);
+    const base = await this.findBaseFile(oldFileName, categoryFile);
+    const takenBase = base && this.getOtherBaseFile(base, newName);
+    if (takenBase) {
+      new Notice(`Base file "${takenBase.path}" already exists`);
       return false;
     }
 
-    const regexFlags = this.settings.caseSensitive ? "g" : "gi";
-    const replaceInFile = (file: TFile, pattern: string, replacement: string) =>
-      this.app.vault.process(file, (content) =>
-        content.replace(new RegExp(pattern, regexFlags), () => replacement)
-      );
-
     try {
-      // 1. Rename category file (in its folder; links are updated according to the user's settings)
+      // Rename category file (in its folder; links are updated according to the user's settings)
+      const oldPath = categoryFile?.path;
       if (categoryFile) {
         const parentPath = categoryFile.parent ? categoryFile.parent.path : this.settings.categoriesFolder;
-        await this.app.fileManager.renameFile(
-          categoryFile,
-          normalizePath(`${parentPath}/${newName}.md`)
-        );
+        this.ownRename = categoryFile.path;
+        try {
+          await this.app.fileManager.renameFile(
+            categoryFile,
+            normalizePath(`${parentPath}/${newName}.md`)
+          );
+        } finally {
+          this.ownRename = null;
+        }
       }
 
-      // 2. Rename base file
-      if (baseFile instanceof TFile) {
-        await this.app.fileManager.renameFile(baseFile, newBasePath);
-      }
-
-      // 3. Update content of category file (wikilink to base)
-      if (categoryFile) {
-        await replaceInFile(categoryFile, `!\\[\\[${this.escapeRegex(oldFileName)}\\.base\\]\\]`, `![[${newName}.base]]`);
-      }
-
-      // 4. Update content of base file (link filter)
-      if (baseFile instanceof TFile) {
-        await replaceInFile(baseFile, `link\\("${this.escapeRegex(oldFileName)}"\\)`, `link("${newName}")`);
-      }
-
-      // 5. Update all notes that use this category
-      for (const file of this.app.vault.getMarkdownFiles()) {
-        if (!this.usesCategory(file, oldName)) continue;
-
-        // Replace the category in the frontmatter (plain text and wikilinks, keeps aliases)
-        await this.app.fileManager.processFrontMatter(file, (fm) => {
-          const value = fm.categories;
-          if (value === null || value === undefined) return;
-
-          const list: unknown[] = Array.isArray(value) ? value : [value];
-          let changed = false;
-          const updated: unknown[] = [];
-          for (const cat of list) {
-            const parsed = this.parseCategoryValue(cat, file.path);
-            const sanitized = parsed.map((p) => this.validateCategoryName(p.name).sanitized);
-            if (!sanitized.some((name) => this.categoryNamesMatch(name, oldName))) {
-              updated.push(cat);
-              continue;
-            }
-            // An entry with several links ("[[Old]], [[B]]") is split into separate links
-            changed = true;
-            parsed.forEach((p, i) => {
-              if (sanitized[i]) {
-                const name = this.categoryNamesMatch(sanitized[i], oldName) ? newName : sanitized[i];
-                updated.push(this.formatCategoryLink(name, p.alias));
-              }
-            });
-          }
-
-          if (changed) {
-            fm.categories = Array.isArray(value) || updated.length !== 1 ? updated : updated[0];
-          }
-        });
-      }
-
-      // 6. Wait until the metadata cache shows the new name (processing waiting for the rename reads it)
-      await this.waitForReindex(oldName, newName);
-
-      // 7. Refresh the active editor if it was affected (re-render by setting the same state)
-      const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-      if (activeView?.file && this.app.metadataCache.getFileCache(activeView.file)?.frontmatter?.categories) {
-        await activeView.setState(activeView.getState(), { history: false });
-      }
+      await this.updateRenamedCategory({ page: categoryFile, base, oldName: oldFileName, newName, oldPath });
 
       this.notify(`Renamed category: ${oldName} → ${newName}`);
       return true;
@@ -1020,6 +1258,79 @@ tags:
       console.error("Auto Categories: Error renaming category", error);
       new Notice(`Error renaming category: ${error}`);
       return false;
+    }
+  }
+
+  /**
+   * Update everything that depends on the name of a category after its page was renamed
+   */
+  private async updateRenamedCategory({ page, base, oldName, newName, oldPath }: {
+    page: TFile | null;
+    base: TFile | null;
+    oldName: string;
+    newName: string;
+    // Path of the page before the rename
+    oldPath?: string;
+  }): Promise<void> {
+    // 1. Rename base file
+    if (base) {
+      await this.app.fileManager.renameFile(base, this.getRenamedBasePath(base, newName));
+    }
+
+    // 2. Update content of category file (embedded base)
+    if (page) {
+      await this.app.vault.process(page, (content) =>
+        content.replace(this.embedPattern(oldName), (_match, before: string, after: string) => before + newName + after)
+      );
+    }
+
+    // 3. Update content of base file (link filter)
+    if (base) {
+      const filter = new RegExp(`link\\("${this.escapeRegex(oldName)}"\\)`, this.settings.caseSensitive ? "g" : "gi");
+      await this.app.vault.process(base, (content) => content.replace(filter, () => `link("${newName}")`));
+    }
+
+    // 4. Update all notes that use this category
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (!this.usesCategory(file, oldName, oldPath)) continue;
+
+      // Replace the category in the frontmatter (plain text and wikilinks, keeps aliases)
+      await this.app.fileManager.processFrontMatter(file, (fm) => {
+        const key = findCategoriesKey(fm);
+        const value = key && fm[key];
+        if (!key || !value) return;
+
+        const list: unknown[] = Array.isArray(value) ? value : [value];
+        let changed = false;
+        const updated: unknown[] = [];
+        for (const cat of list) {
+          const parsed = this.parseCategoryValue(cat, file.path, oldPath);
+          const sanitized = parsed.map((p) => this.validateCategoryName(p.name).sanitized);
+          if (!sanitized.some((name) => this.categoryNamesMatch(name, oldName))) {
+            updated.push(cat);
+            continue;
+          }
+          // An entry with several links ("[[Old]], [[B]]") is split into separate links
+          changed = true;
+          parsed.forEach((p, i) => {
+            if (sanitized[i]) {
+              const name = this.categoryNamesMatch(sanitized[i], oldName) ? newName : sanitized[i];
+              updated.push(this.formatCategoryLink(name, p.alias));
+            }
+          });
+        }
+
+        if (changed) fm[key] = updated;
+      });
+    }
+
+    // 5. Wait until the metadata cache shows the new name (the overview reads it)
+    await this.waitForReindex(oldName, newName, oldPath);
+
+    // 6. Refresh the active editor if it was affected (re-render by setting the same state)
+    const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (activeView?.file && this.getCachedCategories(activeView.file, true)) {
+      await activeView.setState(activeView.getState(), { history: false });
     }
   }
 
@@ -1347,7 +1658,7 @@ class AutoCategoriesSettingTab extends PluginSettingTab {
     this.addToggleSetting("Show notifications", "Show notices when categories are created", "showNotifications");
     this.addTextSetting("Nested category separator", "Separator for nested categories (e.g., Travel/Europe becomes Travel - Europe)", " - ",
       settings.nestedSeparator, (value) => (settings.nestedSeparator = value || " - "));
-    this.addTextSetting("Debounce delay (ms)", "Delay before processing changes to notes that are not open in the active editor. The note you are editing is processed when you leave it.", "500",
+    this.addTextSetting("Debounce delay (ms)", "Delay before a changed note is processed. For the note you are editing it starts once you leave the properties; its categories are converted to links when you leave the note.", "500",
       String(settings.debounceDelay), (value) => {
         const num = parseInt(value, 10);
         settings.debounceDelay = isNaN(num) || num < 0 ? 500 : num;
